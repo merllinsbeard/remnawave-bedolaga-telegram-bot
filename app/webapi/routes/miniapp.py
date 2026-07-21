@@ -7158,7 +7158,7 @@ async def switch_tariff_endpoint(
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
         if hasattr(subscription, 'id') and hasattr(subscription, 'user_id'):
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=subscription.user_id,
                 action='update',
@@ -7356,7 +7356,7 @@ async def purchase_traffic_topup_endpoint(
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
         if hasattr(subscription, 'id') and hasattr(subscription, 'user_id'):
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=subscription.user_id,
                 action='update',
@@ -7603,7 +7603,7 @@ async def toggle_daily_subscription_pause_endpoint(
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
             if hasattr(subscription, 'id') and hasattr(subscription, 'user_id'):
-                remnawave_retry_queue.enqueue(
+                await remnawave_retry_queue.enqueue(
                     subscription_id=subscription.id,
                     user_id=subscription.user_id,
                     action='update',

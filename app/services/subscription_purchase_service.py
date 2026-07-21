@@ -1196,7 +1196,7 @@ class MiniAppSubscriptionPurchaseService:
             logger.error('Failed to sync subscription with RemnaWave', remnawave_error=remnawave_error)
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=user.id,
                 action='create' if not getattr(subscription, 'remnawave_uuid', None) else 'update',

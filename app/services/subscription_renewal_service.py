@@ -499,26 +499,14 @@ class SubscriptionRenewalService:
         subscription_service = SubscriptionService()
         try:
             await db.refresh(user)
-            if settings.is_multi_tariff_enabled():
-                _should_create = not subscription_after.remnawave_uuid
-            else:
-                _should_create = not getattr(user, 'remnawave_uuid', None)
-
             async with asyncio.timeout(REMNAWAVE_SYNC_TIMEOUT):
-                if _should_create:
-                    await subscription_service.create_remnawave_user(
-                        db,
-                        subscription_after,
-                        reset_traffic=reset_traffic,
-                        reset_reason='subscription renewal',
-                    )
-                else:
-                    await subscription_service.update_remnawave_user(
-                        db,
-                        subscription_after,
-                        reset_traffic=reset_traffic,
-                        reset_reason='subscription renewal',
-                    )
+                await subscription_service.deliver_remnawave_lifecycle(
+                    db,
+                    subscription_after,
+                    operation='renew',
+                    reset_traffic=reset_traffic,
+                    reset_reason='subscription renewal',
+                )
         except RemnaWaveConfigurationError as error:  # pragma: no cover - configuration issues
             logger.warning('RemnaWave update skipped', error=error)
         except Exception as error:  # pragma: no cover - defensive logging
@@ -529,10 +517,11 @@ class SubscriptionRenewalService:
             )
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription_after.id,
                 user_id=subscription_after.user_id,
                 action='create' if not getattr(subscription_after, 'remnawave_uuid', None) else 'update',
+                operation='renew',
             )
 
         # Сброс привязанных устройств при продлении (если включено)

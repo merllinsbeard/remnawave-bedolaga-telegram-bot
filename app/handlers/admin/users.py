@@ -4534,7 +4534,14 @@ async def _deactivate_user_subscription(
             user = await get_user_by_id(db, user_id)
             _uuid = getattr(user, 'remnawave_uuid', None)
         if _uuid:
-            await subscription_service.disable_remnawave_user(_uuid)
+            if settings.is_durable_remnawave_lifecycle_enabled():
+                await subscription_service.deliver_remnawave_lifecycle(
+                    db,
+                    subscription,
+                    operation='suspend',
+                )
+            else:
+                await subscription_service.disable_remnawave_user(_uuid)
 
         logger.info('Админ деактивировал подписку пользователя', admin_id=admin_id, user_id=user_id)
         return True

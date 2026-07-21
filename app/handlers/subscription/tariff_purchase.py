@@ -1135,7 +1135,7 @@ async def handle_custom_confirm(
             logger.error('Ошибка обновления Remnawave', error=e)
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=db_user.id,
                 action='create',
@@ -1737,7 +1737,7 @@ async def confirm_tariff_purchase(
         logger.error('Ошибка обновления Remnawave', error=e)
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-        remnawave_retry_queue.enqueue(
+        await remnawave_retry_queue.enqueue(
             subscription_id=subscription.id,
             user_id=db_user.id,
             action='create',
@@ -2032,7 +2032,7 @@ async def confirm_daily_tariff_purchase(
         logger.error('Ошибка обновления Remnawave', error=e)
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-        remnawave_retry_queue.enqueue(
+        await remnawave_retry_queue.enqueue(
             subscription_id=subscription.id,
             user_id=db_user.id,
             action='create',
@@ -2620,7 +2620,7 @@ async def confirm_tariff_extend(
             logger.error('Ошибка обновления Remnawave', error=e)
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=db_user.id,
                 action='create',
@@ -3314,36 +3314,26 @@ async def confirm_tariff_switch(
         # Обновляем пользователя в Remnawave
         try:
             subscription_service = SubscriptionService()
-            if settings.is_multi_tariff_enabled():
-                _should_create = not subscription.remnawave_uuid
-            else:
-                _should_create = not getattr(db_user, 'remnawave_uuid', None)
-
-            if _should_create:
-                await subscription_service.create_remnawave_user(
-                    db,
-                    subscription,
-                    reset_traffic=settings.RESET_TRAFFIC_ON_TARIFF_SWITCH,
-                    reset_reason='переключение тарифа',
-                )
-            else:
-                await subscription_service.update_remnawave_user(
-                    db,
-                    subscription,
-                    reset_traffic=settings.RESET_TRAFFIC_ON_TARIFF_SWITCH,
-                    reset_reason='переключение тарифа',
-                )
+            await subscription_service.deliver_remnawave_lifecycle(
+                db,
+                subscription,
+                operation='switch',
+                reset_traffic=settings.RESET_TRAFFIC_ON_TARIFF_SWITCH,
+                reset_reason='переключение тарифа',
+            )
         except Exception as e:
             logger.error('Ошибка обновления Remnawave при переключении тарифа', error=e)
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=db_user.id,
                 action='create',
+                operation='switch',
             )
 
-        # Гарантированный сброс устройств при смене тарифа
+        # Опциональный сброс устройств при смене тарифа. Durable lifecycle
+        # валидирует эту настройку как false, сохраняя HWID assignment.
         await db.refresh(db_user)
         _reset_uuid = (
             subscription.remnawave_uuid
@@ -3355,7 +3345,7 @@ async def confirm_tariff_switch(
                 'Multi-tariff: subscription missing remnawave_uuid, using user fallback',
                 subscription_id=getattr(subscription, 'id', None),
             )
-        if _reset_uuid:
+        if settings.RESET_DEVICES_ON_TARIFF_SWITCH and _reset_uuid:
             try:
                 from app.services.remnawave_service import RemnaWaveService
 
@@ -3587,36 +3577,25 @@ async def confirm_daily_tariff_switch(
         # Обновляем пользователя в Remnawave (сброс трафика по админ-настройке)
         try:
             subscription_service = SubscriptionService()
-            if settings.is_multi_tariff_enabled():
-                _should_create = not subscription.remnawave_uuid
-            else:
-                _should_create = not getattr(db_user, 'remnawave_uuid', None)
-
-            if _should_create:
-                await subscription_service.create_remnawave_user(
-                    db,
-                    subscription,
-                    reset_traffic=settings.RESET_TRAFFIC_ON_TARIFF_SWITCH,
-                    reset_reason='смена на суточный тариф',
-                )
-            else:
-                await subscription_service.update_remnawave_user(
-                    db,
-                    subscription,
-                    reset_traffic=settings.RESET_TRAFFIC_ON_TARIFF_SWITCH,
-                    reset_reason='смена на суточный тариф',
-                )
+            await subscription_service.deliver_remnawave_lifecycle(
+                db,
+                subscription,
+                operation='switch',
+                reset_traffic=settings.RESET_TRAFFIC_ON_TARIFF_SWITCH,
+                reset_reason='смена на суточный тариф',
+            )
         except Exception as e:
             logger.error('Ошибка обновления Remnawave', error=e)
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=db_user.id,
                 action='create',
+                operation='switch',
             )
 
-        # Гарантированный сброс устройств при смене тарифа
+        # Опциональный сброс устройств при смене тарифа.
         await db.refresh(db_user)
         _reset_uuid_daily = (
             subscription.remnawave_uuid
@@ -3628,7 +3607,7 @@ async def confirm_daily_tariff_switch(
                 'Multi-tariff: subscription missing remnawave_uuid, using user fallback',
                 subscription_id=getattr(subscription, 'id', None),
             )
-        if _reset_uuid_daily:
+        if settings.RESET_DEVICES_ON_TARIFF_SWITCH and _reset_uuid_daily:
             try:
                 from app.services.remnawave_service import RemnaWaveService
 
@@ -4386,36 +4365,25 @@ async def confirm_instant_switch(
         # Обновляем пользователя в Remnawave (сброс трафика по админ-настройке)
         try:
             subscription_service = SubscriptionService()
-            if settings.is_multi_tariff_enabled():
-                _should_create = not subscription.remnawave_uuid
-            else:
-                _should_create = not getattr(db_user, 'remnawave_uuid', None)
-
-            if _should_create:
-                await subscription_service.create_remnawave_user(
-                    db,
-                    subscription,
-                    reset_traffic=settings.RESET_TRAFFIC_ON_TARIFF_SWITCH,
-                    reset_reason='мгновенное переключение тарифа',
-                )
-            else:
-                await subscription_service.update_remnawave_user(
-                    db,
-                    subscription,
-                    reset_traffic=settings.RESET_TRAFFIC_ON_TARIFF_SWITCH,
-                    reset_reason='мгновенное переключение тарифа',
-                )
+            await subscription_service.deliver_remnawave_lifecycle(
+                db,
+                subscription,
+                operation='switch',
+                reset_traffic=settings.RESET_TRAFFIC_ON_TARIFF_SWITCH,
+                reset_reason='мгновенное переключение тарифа',
+            )
         except Exception as e:
             logger.error('Ошибка обновления Remnawave при мгновенном переключении', error=e)
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=db_user.id,
                 action='create',
+                operation='switch',
             )
 
-        # Гарантированный сброс устройств при смене тарифа
+        # Опциональный сброс устройств при смене тарифа.
         await db.refresh(db_user)
         _reset_uuid_instant = (
             subscription.remnawave_uuid
@@ -4427,7 +4395,7 @@ async def confirm_instant_switch(
                 'Multi-tariff: subscription missing remnawave_uuid, using user fallback',
                 subscription_id=getattr(subscription, 'id', None),
             )
-        if _reset_uuid_instant:
+        if settings.RESET_DEVICES_ON_TARIFF_SWITCH and _reset_uuid_instant:
             try:
                 from app.services.remnawave_service import RemnaWaveService
 

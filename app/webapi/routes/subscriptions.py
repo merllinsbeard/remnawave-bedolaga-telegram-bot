@@ -418,7 +418,10 @@ async def delete_subscription(
     )
     if disable_uuid:
         subscription_service = SubscriptionService()
-        await subscription_service.disable_remnawave_user(disable_uuid)
+        if settings.is_durable_remnawave_lifecycle_enabled():
+            await subscription_service.update_remnawave_user(db, subscription, operation='suspend')
+        else:
+            await subscription_service.disable_remnawave_user(disable_uuid)
 
     subscription = await _get_subscription(db, subscription.id)
     return _serialize_subscription(subscription)

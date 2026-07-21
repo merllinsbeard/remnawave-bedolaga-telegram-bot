@@ -1124,7 +1124,7 @@ async def purchase_tariff(
             logger.error('Failed to sync subscription with RemnaWave', remnawave_error=remnawave_error)
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=user.id,
                 action='create' if _should_create else 'update',
@@ -1524,7 +1524,7 @@ async def activate_trial(
     if subscription_service.is_configured and panel_user is None:
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-        remnawave_retry_queue.enqueue(
+        await remnawave_retry_queue.enqueue(
             subscription_id=subscription.id,
             user_id=user.id,
             action='create',

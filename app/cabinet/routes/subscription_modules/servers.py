@@ -251,7 +251,7 @@ async def update_countries(
         logger.error('Failed to sync countries with RemnaWave', error=e)
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-        remnawave_retry_queue.enqueue(
+        await remnawave_retry_queue.enqueue(
             subscription_id=subscription.id,
             user_id=user.id,
             action='update' if _has_panel else 'create',

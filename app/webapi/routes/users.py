@@ -580,7 +580,14 @@ async def delete_user_subscription(
     remnawave_uuid = subscription.remnawave_uuid if settings.is_multi_tariff_enabled() else user.remnawave_uuid
     if remnawave_uuid:
         subscription_service = SubscriptionService()
-        await subscription_service.disable_remnawave_user(remnawave_uuid)
+        if settings.is_durable_remnawave_lifecycle_enabled():
+            await subscription_service.deliver_remnawave_lifecycle(
+                db,
+                subscription,
+                operation='suspend',
+            )
+        else:
+            await subscription_service.disable_remnawave_user(remnawave_uuid)
 
     # Перезагружаем пользователя
     user = await get_user_by_id(db, user.id)

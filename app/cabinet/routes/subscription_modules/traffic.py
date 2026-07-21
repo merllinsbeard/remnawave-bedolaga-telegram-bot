@@ -372,7 +372,7 @@ async def purchase_traffic(
         logger.error('Failed to sync traffic with RemnaWave', error=e)
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-        remnawave_retry_queue.enqueue(
+        await remnawave_retry_queue.enqueue(
             subscription_id=subscription.id,
             user_id=user.id,
             action='create' if _should_create else 'update',
@@ -680,7 +680,7 @@ async def switch_traffic_package(
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
         if hasattr(subscription, 'id') and hasattr(subscription, 'user_id'):
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=subscription.user_id,
                 action='create' if _should_create else 'update',

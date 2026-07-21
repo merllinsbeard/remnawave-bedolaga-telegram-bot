@@ -538,6 +538,12 @@ class MonitoringService:
                 _tariff_name = subscription.tariff.name if getattr(subscription, 'tariff', None) else None
 
                 await expire_subscription(db, subscription)
+                if settings.is_durable_remnawave_lifecycle_enabled():
+                    await self.subscription_service.deliver_remnawave_lifecycle(
+                        db,
+                        subscription,
+                        operation='expire',
+                    )
 
                 user = await get_user_by_id(db, subscription.user_id)
                 if user and self.bot:
@@ -583,6 +589,35 @@ class MonitoringService:
                     subscription_id=subscription.id,
                 )
                 return None
+
+            if settings.is_durable_remnawave_lifecycle_enabled():
+                try:
+                    await db.refresh(subscription, ['tariff'])
+                except Exception:
+                    pass
+                current_time = datetime.now(UTC)
+                operation = 'reconcile'
+                if subscription.status == SubscriptionStatus.ACTIVE.value and subscription.end_date <= current_time:
+                    tariff = getattr(subscription, 'tariff', None)
+                    is_active_daily = (
+                        tariff is not None
+                        and getattr(tariff, 'is_daily', False)
+                        and not getattr(subscription, 'is_daily_paused', False)
+                    )
+                    if not is_active_daily:
+                        subscription.status = SubscriptionStatus.EXPIRED.value
+                        await db.commit()
+                        operation = 'expire'
+                elif subscription.status in (
+                    SubscriptionStatus.EXPIRED.value,
+                    SubscriptionStatus.DISABLED.value,
+                ):
+                    operation = 'expire' if subscription.status == SubscriptionStatus.EXPIRED.value else 'suspend'
+                return await self.subscription_service.deliver_remnawave_lifecycle(
+                    db,
+                    subscription,
+                    operation=operation,
+                )
 
             user = await get_user_by_id(db, subscription.user_id)
             remnawave_uuid = (
@@ -1029,7 +1064,14 @@ class MonitoringService:
                             )
                             if panel_uuid:
                                 try:
-                                    await self.subscription_service.disable_remnawave_user(panel_uuid)
+                                    if settings.is_durable_remnawave_lifecycle_enabled():
+                                        await self.subscription_service.deliver_remnawave_lifecycle(
+                                            batch_db,
+                                            subscription,
+                                            operation='suspend',
+                                        )
+                                    else:
+                                        await self.subscription_service.disable_remnawave_user(panel_uuid)
                                 except Exception as api_error:
                                     logger.error(
                                         'Failed to disable RemnaWave user',
@@ -1104,7 +1146,13 @@ class MonitoringService:
                                 else:
                                     _should_create = not getattr(user, 'remnawave_uuid', None)
 
-                                if _should_create:
+                                if settings.is_durable_remnawave_lifecycle_enabled():
+                                    await self.subscription_service.deliver_remnawave_lifecycle(
+                                        batch_db,
+                                        subscription,
+                                        operation='resume',
+                                    )
+                                elif _should_create:
                                     # create_remnawave_user calls db.commit() internally --
                                     # flush accumulated batch state first to preserve atomicity.
                                     await batch_db.commit()
@@ -1611,6 +1659,7 @@ class MonitoringService:
                                     subscription,
                                     reset_traffic=settings.RESET_TRAFFIC_ON_PAYMENT,
                                     reset_reason='автопродление подписки',
+                                    operation='renew',
                                 )
                             except Exception as sync_exc:
                                 logger.error(

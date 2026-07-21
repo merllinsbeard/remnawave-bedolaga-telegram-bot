@@ -378,7 +378,7 @@ async def _activate_pending_trial(
             # ретрая юзер не появился бы в панели (паттерн cabinet POST /trial).
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-            remnawave_retry_queue.enqueue(subscription_id=subscription.id, user_id=user.id, action='create')
+            await remnawave_retry_queue.enqueue(subscription_id=subscription.id, user_id=user.id, action='create')
             logger.warning(
                 'Триал по диплинку без Remnawave-пользователя — поставлен в очередь ретраев',
                 user_id=user.id,
@@ -477,7 +477,7 @@ async def _claim_phantom_user(
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
             if hasattr(phantom_sub, 'id') and hasattr(phantom_sub, 'user_id'):
-                remnawave_retry_queue.enqueue(
+                await remnawave_retry_queue.enqueue(
                     subscription_id=phantom_sub.id,
                     user_id=phantom_sub.user_id,
                     action='update',
@@ -2835,7 +2835,7 @@ async def required_sub_channel_check(
                 for sub in _subs:
                     if sub.is_trial and sub.status == SubscriptionStatus.ACTIVE.value:
                         if hasattr(sub, 'id') and hasattr(sub, 'user_id'):
-                            remnawave_retry_queue.enqueue(
+                            await remnawave_retry_queue.enqueue(
                                 subscription_id=sub.id,
                                 user_id=sub.user_id,
                                 action='update'

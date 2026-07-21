@@ -12,6 +12,13 @@ from app.database.crud.server_squad import get_all_server_squads
 from app.database.crud.user import get_user_by_id
 from app.database.models import Subscription, SubscriptionStatus, User
 from app.external.remnawave_api import RemnaWaveAPI, RemnaWaveAPIError, RemnaWaveUser, TrafficLimitStrategy, UserStatus
+from app.services.remnawave_lifecycle import (
+    DesiredSquadState,
+    LifecycleOperation,
+    RemnaWaveLifecycleError,
+    ensure_identity_preserved,
+    resolve_desired_squad_state,
+)
 from app.utils.subscription_utils import (
     resolve_hwid_device_limit_for_payload,
 )
@@ -153,6 +160,77 @@ class SubscriptionService:
         async with self.api as api:
             yield api
 
+    async def _begin_lifecycle_delivery(
+        self,
+        db: AsyncSession,
+        subscription: Subscription,
+        *,
+        action: str,
+        operation: LifecycleOperation,
+        lifecycle_revision: int | None,
+    ) -> tuple[int | None, DesiredSquadState]:
+        if not settings.is_durable_remnawave_lifecycle_enabled():
+            return None, resolve_desired_squad_state(subscription, getattr(subscription, 'tariff', None))
+        # Serialize first assignment against concurrent create/renew/switch
+        # writers. The chosen shard is committed atomically with the outbox row.
+        await db.refresh(
+            subscription,
+            ['assigned_capacity_squad_uuid', 'connected_squads'],
+            with_for_update=True,
+        )
+        squad_state = resolve_desired_squad_state(subscription, getattr(subscription, 'tariff', None))
+        if lifecycle_revision is not None:
+            return lifecycle_revision, squad_state
+
+        from app.services.remnawave_retry_queue import remnawave_retry_queue
+
+        revision = await remnawave_retry_queue.enqueue(
+            subscription_id=subscription.id,
+            user_id=subscription.user_id,
+            action=action,
+            operation=operation,
+            db=db,
+            commit=True,
+        )
+        return revision, squad_state
+
+    async def _complete_lifecycle_delivery(
+        self,
+        db: AsyncSession,
+        subscription_id: int,
+        lifecycle_revision: int | None,
+    ) -> None:
+        if lifecycle_revision is None:
+            return
+        from app.services.remnawave_retry_queue import remnawave_retry_queue
+
+        await remnawave_retry_queue.mark_delivered(
+            subscription_id,
+            lifecycle_revision,
+            db=db,
+            commit=False,
+        )
+
+    async def _fail_lifecycle_delivery(
+        self,
+        subscription_id: int,
+        lifecycle_revision: int | None,
+        error: Exception,
+    ) -> None:
+        if lifecycle_revision is None:
+            return
+        from app.services.remnawave_retry_queue import remnawave_retry_queue
+
+        await remnawave_retry_queue.mark_failed(subscription_id, lifecycle_revision, str(error))
+
+    @staticmethod
+    def _desired_panel_status(subscription: Subscription) -> UserStatus:
+        is_active = subscription.status in (
+            SubscriptionStatus.ACTIVE.value,
+            SubscriptionStatus.TRIAL.value,
+        ) and subscription.end_date > datetime.now(UTC)
+        return UserStatus.ACTIVE if is_active else UserStatus.DISABLED
+
     async def create_remnawave_user(
         self,
         db: AsyncSession,
@@ -160,17 +238,24 @@ class SubscriptionService:
         *,
         reset_traffic: bool = False,
         reset_reason: str | None = None,
+        operation: LifecycleOperation = 'create',
+        lifecycle_revision: int | None = None,
     ) -> RemnaWaveUser | None:
+        active_revision = lifecycle_revision
         try:
             user = await get_user_by_id(db, subscription.user_id)
             if not user:
                 logger.error('Пользователь не найден', user_id=subscription.user_id)
                 return None
 
-            validation_success = await self.validate_and_clean_subscription(db, subscription, user)
-            if not validation_success:
-                logger.error('Ошибка валидации подписки для пользователя', _format_user_log=self._format_user_log(user))
-                return None
+            if not settings.is_durable_remnawave_lifecycle_enabled():
+                validation_success = await self.validate_and_clean_subscription(db, subscription, user)
+                if not validation_success:
+                    logger.error(
+                        'Ошибка валидации подписки для пользователя',
+                        _format_user_log=self._format_user_log(user),
+                    )
+                    return None
 
             # Загружаем tariff заранее, чтобы избежать lazy loading в async контексте
             try:
@@ -178,10 +263,14 @@ class SubscriptionService:
             except Exception:
                 pass  # tariff может быть None или уже загружен
 
+            active_revision, squad_state = await self._begin_lifecycle_delivery(
+                db,
+                subscription,
+                action='create',
+                operation=operation,
+                lifecycle_revision=lifecycle_revision,
+            )
             user_tag = self._resolve_user_tag(subscription)
-
-            # Определяем внешний сквад из тарифа
-            ext_squad_uuid = subscription.tariff.external_squad_uuid if subscription.tariff else None
 
             async with self.get_api_client() as api:
                 hwid_limit = resolve_hwid_device_limit_for_payload(subscription)
@@ -194,7 +283,7 @@ class SubscriptionService:
                         subscription,
                         user_tag=user_tag,
                         hwid_limit=hwid_limit,
-                        ext_squad_uuid=ext_squad_uuid,
+                        squad_state=squad_state,
                         reset_traffic=reset_traffic,
                         reset_reason=reset_reason,
                     )
@@ -205,7 +294,7 @@ class SubscriptionService:
                         subscription,
                         user_tag=user_tag,
                         hwid_limit=hwid_limit,
-                        ext_squad_uuid=ext_squad_uuid,
+                        squad_state=squad_state,
                         reset_traffic=reset_traffic,
                         reset_reason=reset_reason,
                     )
@@ -218,6 +307,7 @@ class SubscriptionService:
                 if not settings.is_multi_tariff_enabled():
                     user.remnawave_uuid = updated_user.uuid
 
+                await self._complete_lifecycle_delivery(db, subscription.id, active_revision)
                 await db.commit()
 
                 logger.info('✅ Создан/обновлен RemnaWave пользователь для подписки', subscription_id=subscription.id)
@@ -227,11 +317,46 @@ class SubscriptionService:
                 return updated_user
 
         except RemnaWaveAPIError as e:
+            await self._fail_lifecycle_delivery(subscription.id, active_revision, e)
             logger.error('Ошибка RemnaWave API', error=e)
             return None
         except Exception as e:
+            await self._fail_lifecycle_delivery(subscription.id, active_revision, e)
             logger.error('Ошибка создания RemnaWave пользователя', error=e)
             return None
+
+    async def deliver_remnawave_lifecycle(
+        self,
+        db: AsyncSession,
+        subscription: Subscription,
+        *,
+        operation: LifecycleOperation,
+        lifecycle_revision: int | None = None,
+        reset_traffic: bool = False,
+        reset_reason: str | None = None,
+    ) -> RemnaWaveUser | None:
+        """Deliver one desired snapshot using the current persisted identity.
+
+        The create/update choice is deliberately recomputed on every attempt.
+        A retry can therefore recover after a prior create committed in the panel
+        or after local identity was populated by a concurrent reconciler.
+        """
+
+        user = await get_user_by_id(db, subscription.user_id)
+        if user is None:
+            return None
+        has_panel_identity = (
+            bool(subscription.remnawave_uuid) if settings.is_multi_tariff_enabled() else bool(user.remnawave_uuid)
+        )
+        delivery = self.update_remnawave_user if has_panel_identity else self.create_remnawave_user
+        return await delivery(
+            db,
+            subscription,
+            reset_traffic=reset_traffic,
+            reset_reason=reset_reason,
+            operation=operation,
+            lifecycle_revision=lifecycle_revision,
+        )
 
     async def _create_or_update_remnawave_user_multi(
         self,
@@ -241,7 +366,7 @@ class SubscriptionService:
         *,
         user_tag: str | None,
         hwid_limit: int | None,
-        ext_squad_uuid: str | None,
+        squad_state: DesiredSquadState,
         reset_traffic: bool,
         reset_reason: str | None,
     ) -> RemnaWaveUser:
@@ -254,7 +379,7 @@ class SubscriptionService:
             user_id=user.id,
         )
         common_kwargs = dict(
-            status=UserStatus.ACTIVE,
+            status=self._desired_panel_status(subscription),
             expire_at=subscription.end_date,
             traffic_limit_bytes=self._gb_to_bytes(subscription.traffic_limit_gb),
             traffic_limit_strategy=get_traffic_reset_strategy(subscription.tariff),
@@ -262,36 +387,28 @@ class SubscriptionService:
             email=user.email,
             description=description,
         )
-        if subscription.connected_squads:
+        if settings.is_durable_remnawave_lifecycle_enabled():
+            common_kwargs['active_internal_squads'] = squad_state.active_internal_squads
+            common_kwargs['external_squad_uuid'] = squad_state.external_squad_uuid
+        elif subscription.connected_squads:
             common_kwargs['active_internal_squads'] = subscription.connected_squads
         if user_tag is not None:
             common_kwargs['tag'] = user_tag
         if hwid_limit is not None:
             common_kwargs['hwid_device_limit'] = hwid_limit
-        if ext_squad_uuid is not None:
-            common_kwargs['external_squad_uuid'] = ext_squad_uuid
+        if not settings.is_durable_remnawave_lifecycle_enabled() and squad_state.external_squad_uuid is not None:
+            common_kwargs['external_squad_uuid'] = squad_state.external_squad_uuid
 
         # If this subscription already has a Remnawave user — update it
         if subscription.remnawave_uuid:
-            try:
-                existing = await api.get_user_by_uuid(subscription.remnawave_uuid)
-                if existing:
-                    if settings.RESET_DEVICES_ON_RENEWAL:
-                        try:
-                            await api.reset_user_devices(existing.uuid)
-                        except Exception as hwid_error:
-                            logger.warning('⚠️ Не удалось сбросить HWID', hwid_error=hwid_error)
-
-                    updated = await api.update_user(uuid=existing.uuid, **common_kwargs)
-                    if reset_traffic:
-                        await self._reset_user_traffic(api, updated.uuid, user, reset_reason)
-                    return updated
-            except Exception:
-                logger.warning(
-                    '⚠️ Не удалось найти Remnawave юзера по UUID подписки, создаём нового',
-                    subscription_id=subscription.id,
-                    remnawave_uuid=subscription.remnawave_uuid,
-                )
+            existing = await api.get_user_by_uuid(subscription.remnawave_uuid)
+            if existing is None:
+                raise RemnaWaveLifecycleError('persisted RemnaWave UUID is missing; refusing replacement user')
+            updated = await api.update_user(uuid=existing.uuid, **common_kwargs)
+            ensure_identity_preserved(subscription, updated, expected_uuid=existing.uuid)
+            if reset_traffic:
+                await self._reset_user_traffic(api, updated.uuid, user, reset_reason)
+            return updated
 
         # New subscription — create a NEW Remnawave user.
         # short_id (6 hex chars) приклеивается к base; helper гарантирует, что
@@ -313,7 +430,13 @@ class SubscriptionService:
             suffix=f'_{short_suffix}',
         )
 
-        updated_user = await api.create_user(username=username, **common_kwargs)
+        updated_user = await api.get_user_by_username(username)
+        if updated_user is not None:
+            existing_uuid = updated_user.uuid
+            updated_user = await api.update_user(uuid=existing_uuid, **common_kwargs)
+            ensure_identity_preserved(subscription, updated_user, expected_uuid=existing_uuid)
+        else:
+            updated_user = await api.create_user(username=username, **common_kwargs)
         if reset_traffic:
             await self._reset_user_traffic(api, updated_user.uuid, user, reset_reason)
         return updated_user
@@ -326,7 +449,7 @@ class SubscriptionService:
         *,
         user_tag: str | None,
         hwid_limit: int | None,
-        ext_squad_uuid: str | None,
+        squad_state: DesiredSquadState,
         reset_traffic: bool,
         reset_reason: str | None,
     ) -> RemnaWaveUser:
@@ -342,12 +465,10 @@ class SubscriptionService:
         # Search for existing Remnawave user
         existing_users = []
         if user.remnawave_uuid:
-            try:
-                existing_user = await api.get_user_by_uuid(user.remnawave_uuid)
-                if existing_user:
-                    existing_users = [existing_user]
-            except Exception:
-                pass
+            existing_user = await api.get_user_by_uuid(user.remnawave_uuid)
+            if existing_user is None:
+                raise RemnaWaveLifecycleError('persisted RemnaWave UUID is missing; refusing replacement user')
+            existing_users = [existing_user]
 
         if not existing_users and user.telegram_id:
             existing_users = await api.get_user_by_telegram_id(user.telegram_id)
@@ -359,7 +480,7 @@ class SubscriptionService:
                 pass
 
         common_kwargs = dict(
-            status=UserStatus.ACTIVE,
+            status=self._desired_panel_status(subscription),
             expire_at=subscription.end_date,
             traffic_limit_bytes=self._gb_to_bytes(subscription.traffic_limit_gb),
             traffic_limit_strategy=get_traffic_reset_strategy(subscription.tariff),
@@ -367,27 +488,24 @@ class SubscriptionService:
             email=user.email,
             description=description,
         )
-        if subscription.connected_squads:
+        if settings.is_durable_remnawave_lifecycle_enabled():
+            common_kwargs['active_internal_squads'] = squad_state.active_internal_squads
+            common_kwargs['external_squad_uuid'] = squad_state.external_squad_uuid
+        elif subscription.connected_squads:
             common_kwargs['active_internal_squads'] = subscription.connected_squads
         if user_tag is not None:
             common_kwargs['tag'] = user_tag
         if hwid_limit is not None:
             common_kwargs['hwid_device_limit'] = hwid_limit
-        if ext_squad_uuid is not None:
-            common_kwargs['external_squad_uuid'] = ext_squad_uuid
+        if not settings.is_durable_remnawave_lifecycle_enabled() and squad_state.external_squad_uuid is not None:
+            common_kwargs['external_squad_uuid'] = squad_state.external_squad_uuid
 
         if existing_users:
             logger.info('🔄 Найден существующий пользователь в панели', _format_user_log=self._format_user_log(user))
             remnawave_user = existing_users[0]
 
-            if settings.RESET_DEVICES_ON_RENEWAL:
-                try:
-                    await api.reset_user_devices(remnawave_user.uuid)
-                    logger.info('🔧 Сброшены HWID устройства', _format_user_log=self._format_user_log(user))
-                except Exception as hwid_error:
-                    logger.warning('⚠️ Не удалось сбросить HWID', hwid_error=hwid_error)
-
             updated_user = await api.update_user(uuid=remnawave_user.uuid, **common_kwargs)
+            ensure_identity_preserved(subscription, updated_user, expected_uuid=remnawave_user.uuid)
             if reset_traffic:
                 await self._reset_user_traffic(api, updated_user.uuid, user, reset_reason)
             return updated_user
@@ -413,7 +531,10 @@ class SubscriptionService:
         reset_traffic: bool = False,
         reset_reason: str | None = None,
         sync_squads: bool = True,
+        operation: LifecycleOperation = 'reconcile',
+        lifecycle_revision: int | None = None,
     ) -> RemnaWaveUser | None:
+        active_revision = lifecycle_revision
         try:
             user = await get_user_by_id(db, subscription.user_id)
             if not user:
@@ -442,6 +563,14 @@ class SubscriptionService:
             except Exception:
                 pass  # tariff может быть None или уже загружен
 
+            active_revision, squad_state = await self._begin_lifecycle_delivery(
+                db,
+                subscription,
+                action='update',
+                operation=operation,
+                lifecycle_revision=lifecycle_revision,
+            )
+
             current_time = datetime.now(UTC)
             # Определяем актуальный статус для отправки в RemnaWave
             # НЕ меняем статус подписки здесь - это задача scheduled job
@@ -464,18 +593,13 @@ class SubscriptionService:
 
             user_tag = self._resolve_user_tag(subscription)
 
-            # Определяем внешний сквад из тарифа
-            ext_squad_uuid = subscription.tariff.external_squad_uuid if subscription.tariff else None
-
             async with self.get_api_client() as api:
                 hwid_limit = resolve_hwid_device_limit_for_payload(subscription)
 
                 update_kwargs = dict(
                     uuid=remnawave_uuid,
                     status=UserStatus.ACTIVE if is_actually_active else UserStatus.DISABLED,
-                    expire_at=subscription.end_date
-                    if is_actually_active
-                    else max(subscription.end_date, current_time + timedelta(minutes=1)),
+                    expire_at=subscription.end_date,
                     traffic_limit_bytes=self._gb_to_bytes(subscription.traffic_limit_gb),
                     traffic_limit_strategy=get_traffic_reset_strategy(subscription.tariff),
                     telegram_id=user.telegram_id,
@@ -489,10 +613,11 @@ class SubscriptionService:
                     ),
                 )
 
-                # Сквады отправляем только при явном sync_squads=True (propagate_squads и пр.)
-                # В рутинных обновлениях пропускаем — сквады уже назначены при создании подписки,
-                # а пересылка стейловых UUID вызывает FK violation → A039 в RemnaWave
-                if sync_squads and subscription.connected_squads:
+                if settings.is_durable_remnawave_lifecycle_enabled():
+                    # Full desired snapshot: [] and null are meaningful clears.
+                    update_kwargs['active_internal_squads'] = squad_state.active_internal_squads
+                    update_kwargs['external_squad_uuid'] = squad_state.external_squad_uuid
+                elif sync_squads and subscription.connected_squads:
                     update_kwargs['active_internal_squads'] = subscription.connected_squads
 
                 if user_tag is not None:
@@ -501,13 +626,15 @@ class SubscriptionService:
                 if hwid_limit is not None:
                     update_kwargs['hwid_device_limit'] = hwid_limit
 
-                # Внешний сквад НЕ пересылаем в рутинных обновлениях — он уже назначен
-                # при создании подписки. Стейловый UUID вызывает FK violation → A039.
-                # Синхронизация сквадов происходит только при sync_squads=True.
-                if sync_squads and ext_squad_uuid is not None:
-                    update_kwargs['external_squad_uuid'] = ext_squad_uuid
+                if (
+                    not settings.is_durable_remnawave_lifecycle_enabled()
+                    and sync_squads
+                    and squad_state.external_squad_uuid is not None
+                ):
+                    update_kwargs['external_squad_uuid'] = squad_state.external_squad_uuid
 
                 updated_user = await api.update_user(**update_kwargs)
+                ensure_identity_preserved(subscription, updated_user, expected_uuid=remnawave_uuid)
 
                 if reset_traffic:
                     if settings.is_multi_tariff_enabled():
@@ -530,6 +657,9 @@ class SubscriptionService:
 
                 subscription.subscription_url = updated_user.subscription_url
                 subscription.subscription_crypto_link = updated_user.happ_crypto_link
+                subscription.remnawave_short_uuid = updated_user.short_uuid
+                subscription.remnawave_uuid = updated_user.uuid
+                await self._complete_lifecycle_delivery(db, subscription.id, active_revision)
                 await db.commit()
 
                 status_text = 'активным' if is_actually_active else 'истёкшим'
@@ -543,9 +673,11 @@ class SubscriptionService:
                 return updated_user
 
         except RemnaWaveAPIError as e:
+            await self._fail_lifecycle_delivery(subscription.id, active_revision, e)
             logger.error('Ошибка RemnaWave API', error=e)
             return None
         except Exception as e:
+            await self._fail_lifecycle_delivery(subscription.id, active_revision, e)
             logger.error('Ошибка обновления RemnaWave пользователя', error=e)
             return None
 
@@ -984,6 +1116,24 @@ class SubscriptionService:
                 await db.refresh(sub, ['tariff'])
             except Exception as exc:
                 logger.warning('Не удалось предзагрузить тариф подписки', subscription_id=sub.id, error=exc)
+
+        if settings.is_durable_remnawave_lifecycle_enabled():
+            failed_ids: list[int] = []
+            synced = 0
+            # Each call commits its desired revision before delivery. Serial DB
+            # use avoids sharing one AsyncSession across concurrent coroutines.
+            for sub in subscriptions:
+                updated = await self.update_remnawave_user(
+                    db,
+                    sub,
+                    sync_squads=True,
+                    operation='reconcile',
+                )
+                if updated is None:
+                    failed_ids.append(sub.id)
+                else:
+                    synced += 1
+            return PropagateSquadsResult(total=len(subscriptions), synced=synced, failed_ids=failed_ids)
 
         # Вычисляем стратегию сброса трафика один раз — все подписки одного тарифа
         sample_tariff = subscriptions[0].tariff or None

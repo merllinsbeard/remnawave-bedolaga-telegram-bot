@@ -30,9 +30,16 @@ import tempfile as _tempfile
 
 os.environ.setdefault('BACKUP_LOCATION', _tempfile.mkdtemp(prefix='bedolaga_test_backups_'))
 
-# Создаём заглушки для драйверов, которых может не быть в окружении тестов.
+# Создаём заглушки только для реально отсутствующих драйверов. Подмена
+# установленного aiosqlite ломает интеграционные SQLite-тесты lifecycle queue.
+# The suite does not connect to PostgreSQL; keep asyncpg stubbed so collection
+# never loads the platform extension. aiosqlite below is exercised for real.
 sys.modules.setdefault('asyncpg', types.ModuleType('asyncpg'))
-sys.modules.setdefault('aiosqlite', types.ModuleType('aiosqlite'))
+
+try:
+    import aiosqlite as _aiosqlite  # noqa: F401
+except ImportError:
+    sys.modules.setdefault('aiosqlite', types.ModuleType('aiosqlite'))
 
 # Эмуляция redis.asyncio, чтобы модуль кеша мог импортироваться.
 if 'redis.asyncio' not in sys.modules:
