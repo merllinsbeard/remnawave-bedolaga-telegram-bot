@@ -119,7 +119,7 @@ class DailySubscriptionService:
         )
         return result.scalar_one()
 
-    async def _process_single_charge(self, db, subscription) -> str:
+    async def _process_single_charge(self, db, subscription, *, lifecycle_operation: str = 'renew') -> str:
         """
         Обрабатывает списание для одной подписки.
 
@@ -162,6 +162,14 @@ class DailySubscriptionService:
         if daily_price > 0 and user.balance_kopeks < daily_price:
             # Недостаточно средств - приостанавливаем подписку
             await suspend_daily_subscription_insufficient_balance(db, subscription)
+            if settings.is_durable_remnawave_lifecycle_enabled():
+                from app.services.subscription_service import SubscriptionService
+
+                await SubscriptionService().deliver_remnawave_lifecycle(
+                    db,
+                    subscription,
+                    operation='suspend',
+                )
 
             # Уведомляем пользователя (rate-limit: 1 раз в 6 часов)
             if self._bot:
@@ -268,6 +276,7 @@ class DailySubscriptionService:
                         reset_traffic=False,
                         reset_reason=None,
                         sync_squads=True,
+                        operation=lifecycle_operation,
                     )
                 else:
                     await subscription_service.create_remnawave_user(
@@ -275,6 +284,7 @@ class DailySubscriptionService:
                         subscription,
                         reset_traffic=False,
                         reset_reason=None,
+                        operation=lifecycle_operation,
                     )
                     # POST может игнорировать activeInternalSquads — отправляем PATCH
                     await db.refresh(user)
@@ -290,6 +300,7 @@ class DailySubscriptionService:
                                 subscription,
                                 reset_traffic=False,
                                 sync_squads=True,
+                                operation=lifecycle_operation,
                             )
                         except Exception as patch_err:
                             logger.warning('Не удалось синхронизировать сквады после создания', error=patch_err)
@@ -298,10 +309,11 @@ class DailySubscriptionService:
                 from app.services.remnawave_retry_queue import remnawave_retry_queue
 
                 if hasattr(subscription, 'id') and hasattr(subscription, 'user_id'):
-                    remnawave_retry_queue.enqueue(
+                    await remnawave_retry_queue.enqueue(
                         subscription_id=subscription.id,
                         user_id=subscription.user_id,
                         action='update' if _has_panel_user else 'create',
+                        operation=lifecycle_operation,
                     )
 
             # Отправляем уведомление администраторам
@@ -632,7 +644,7 @@ class DailySubscriptionService:
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
             if hasattr(subscription, 'id') and hasattr(subscription, 'user_id'):
-                remnawave_retry_queue.enqueue(
+                await remnawave_retry_queue.enqueue(
                     subscription_id=subscription.id,
                     user_id=subscription.user_id,
                     action='update',
@@ -783,7 +795,11 @@ class DailySubscriptionService:
                             )
 
                             # Списываем за первые сутки — charge обновит end_date и last_daily_charge_at
-                            charge_result = await self._process_single_charge(db, subscription)
+                            charge_result = await self._process_single_charge(
+                                db,
+                                subscription,
+                                lifecycle_operation='resume',
+                            )
                             if charge_result == 'charged':
                                 stats['resumed'] += 1
                             elif charge_result == 'error':
@@ -817,7 +833,11 @@ class DailySubscriptionService:
                             )
 
                             # Списываем за сутки
-                            charge_result = await self._process_single_charge(db, subscription)
+                            charge_result = await self._process_single_charge(
+                                db,
+                                subscription,
+                                lifecycle_operation='resume',
+                            )
                             if charge_result == 'charged':
                                 stats['recovered'] += 1
                             elif charge_result == 'error':

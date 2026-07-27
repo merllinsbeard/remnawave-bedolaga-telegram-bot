@@ -496,7 +496,14 @@ class ChannelCheckerMiddleware(BaseMiddleware):
                     )
                     if panel_uuid:
                         try:
-                            await service.disable_remnawave_user(panel_uuid)
+                            if settings.is_durable_remnawave_lifecycle_enabled():
+                                await service.deliver_remnawave_lifecycle(
+                                    db,
+                                    subscription,
+                                    operation='suspend',
+                                )
+                            else:
+                                await service.disable_remnawave_user(panel_uuid)
                         except Exception as api_error:
                             logger.error(
                                 'Failed to disable RemnaWave user',

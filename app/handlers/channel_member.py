@@ -186,7 +186,14 @@ async def on_user_left_channel(event: ChatMemberUpdated, bot: Bot) -> None:
                     )
                 if _uuid:
                     try:
-                        await service.disable_remnawave_user(_uuid)
+                        if settings.is_durable_remnawave_lifecycle_enabled():
+                            await service.deliver_remnawave_lifecycle(
+                                db,
+                                subscription,
+                                operation='suspend',
+                            )
+                        else:
+                            await service.disable_remnawave_user(_uuid)
                     except Exception as api_error:
                         logger.error('Failed to disable RemnaWave user', error=api_error)
 

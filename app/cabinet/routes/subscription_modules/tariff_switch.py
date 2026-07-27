@@ -512,39 +512,33 @@ async def switch_tariff(
             if settings.is_multi_tariff_enabled()
             else getattr(user, 'remnawave_uuid', None)
         )
-        if _has_panel:
-            await subscription_service.update_remnawave_user(
-                db,
-                subscription,
-                reset_traffic=should_reset_traffic,
-                reset_reason='смена тарифа',
-                sync_squads=True,
-            )
-        else:
-            await subscription_service.create_remnawave_user(
-                db,
-                subscription,
-                reset_traffic=should_reset_traffic,
-                reset_reason='смена тарифа',
-            )
+        await subscription_service.deliver_remnawave_lifecycle(
+            db,
+            subscription,
+            operation='switch',
+            reset_traffic=should_reset_traffic,
+            reset_reason='смена тарифа',
+        )
     except Exception as e:
         logger.error('Failed to sync tariff switch with RemnaWave', error=e)
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-        remnawave_retry_queue.enqueue(
+        await remnawave_retry_queue.enqueue(
             subscription_id=subscription.id,
             user_id=user.id,
             action='update' if _has_panel else 'create',
+            operation='switch',
         )
 
-    # Reset all devices on tariff switch
+    # Device reset is explicit and disabled by default. Durable lifecycle rejects
+    # enabling it so tariff switches preserve the existing HWID list.
     devices_reset = False
     _switch_uuid = (
         subscription.remnawave_uuid
         if settings.is_multi_tariff_enabled() and subscription.remnawave_uuid
         else user.remnawave_uuid
     )
-    if _switch_uuid:
+    if settings.RESET_DEVICES_ON_TARIFF_SWITCH and _switch_uuid:
         try:
             service = RemnaWaveService()
             async with service.get_api_client() as api:

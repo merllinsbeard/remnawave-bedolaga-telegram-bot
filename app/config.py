@@ -9,7 +9,7 @@ from urllib.parse import quote as _url_quote, urlparse
 from zoneinfo import ZoneInfo
 
 import structlog
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -154,6 +154,14 @@ class Settings(BaseSettings):
     REMNAWAVE_USER_DELETE_MODE: str = 'delete'  # "delete" или "disable"
     REMNAWAVE_AUTO_SYNC_ENABLED: bool = False
     REMNAWAVE_AUTO_SYNC_TIMES: str = '03:00'
+    # Durable lifecycle is opt-in so existing installations keep their current
+    # squad semantics until they configure and migrate a capacity policy.
+    REMNAWAVE_LIFECYCLE_MODE: Literal['legacy', 'durable'] = 'legacy'
+    REMNAWAVE_CAPACITY_ASSIGNMENT_MODE: Literal['legacy', 'single_optional', 'single_required'] = 'legacy'
+    REMNAWAVE_CAPACITY_SQUAD_UUIDS: str = ''
+    REMNAWAVE_EXTERNAL_SQUAD_POLICY: Literal['tariff', 'global_only'] = 'tariff'
+    REMNAWAVE_LIFECYCLE_RETRY_INTERVAL_SECONDS: int = 120
+    REMNAWAVE_LIFECYCLE_LOCK_TIMEOUT_SECONDS: int = 300
     CABINET_REMNA_SUB_CONFIG: str | None = None  # UUID конфига страницы подписки из RemnaWave
 
     # RemnaWave incoming webhooks (real-time event delivery from backend)
@@ -197,6 +205,7 @@ class Settings(BaseSettings):
     RESET_TRAFFIC_ON_PAYMENT: bool = False
     RESET_TRAFFIC_ON_TARIFF_SWITCH: bool = True
     RESET_DEVICES_ON_RENEWAL: bool = False
+    RESET_DEVICES_ON_TARIFF_SWITCH: bool = False
     TARIFF_SWITCH_UPGRADE_ENABLED: bool = True
     TARIFF_SWITCH_DOWNGRADE_ENABLED: bool = True
     # Мастер-переключатель сброса бесплатного периода при переходе на платный.
@@ -1207,6 +1216,41 @@ class Settings(BaseSettings):
     # Custom Telegram Bot API server URL (for regions where api.telegram.org is blocked)
     # Examples: Cloudflare Worker proxy, self-hosted telegram-bot-api (tdlib), nginx reverse proxy
     TELEGRAM_API_URL: str | None = None
+
+    @model_validator(mode='after')
+    def validate_remnawave_lifecycle_contract(self) -> 'Settings':
+        if self.REMNAWAVE_LIFECYCLE_MODE != 'durable':
+            return self
+
+        if self.REMNAWAVE_CAPACITY_ASSIGNMENT_MODE == 'legacy':
+            raise ValueError(
+                'REMNAWAVE_CAPACITY_ASSIGNMENT_MODE must be single_optional or single_required '
+                'when REMNAWAVE_LIFECYCLE_MODE=durable'
+            )
+        if (
+            self.REMNAWAVE_CAPACITY_ASSIGNMENT_MODE == 'single_required'
+            and not self.get_remnawave_capacity_squad_uuids()
+        ):
+            raise ValueError('single_required capacity assignment requires REMNAWAVE_CAPACITY_SQUAD_UUIDS')
+        if self.REMNAWAVE_EXTERNAL_SQUAD_POLICY != 'global_only':
+            raise ValueError('durable RemnaWave lifecycle requires REMNAWAVE_EXTERNAL_SQUAD_POLICY=global_only')
+        if self.RESET_DEVICES_ON_RENEWAL or self.RESET_DEVICES_ON_TARIFF_SWITCH:
+            raise ValueError('durable RemnaWave lifecycle cannot reset HWID devices automatically')
+        if self.RESET_TRAFFIC_ON_TARIFF_SWITCH:
+            raise ValueError('durable RemnaWave lifecycle requires RESET_TRAFFIC_ON_TARIFF_SWITCH=false')
+        if self.REMNAWAVE_LIFECYCLE_RETRY_INTERVAL_SECONDS < 1:
+            raise ValueError('REMNAWAVE_LIFECYCLE_RETRY_INTERVAL_SECONDS must be positive')
+        if self.REMNAWAVE_LIFECYCLE_LOCK_TIMEOUT_SECONDS < 1:
+            raise ValueError('REMNAWAVE_LIFECYCLE_LOCK_TIMEOUT_SECONDS must be positive')
+        return self
+
+    def get_remnawave_capacity_squad_uuids(self) -> list[str]:
+        return list(
+            dict.fromkeys(item.strip() for item in self.REMNAWAVE_CAPACITY_SQUAD_UUIDS.split(',') if item.strip())
+        )
+
+    def is_durable_remnawave_lifecycle_enabled(self) -> bool:
+        return self.REMNAWAVE_LIFECYCLE_MODE == 'durable'
 
     @field_validator('PROXY_URL', 'NALOGO_PROXY_URL', mode='before')
     @classmethod

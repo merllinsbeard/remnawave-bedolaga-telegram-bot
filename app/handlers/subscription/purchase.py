@@ -2626,7 +2626,7 @@ async def confirm_purchase(callback: types.CallbackQuery, state: FSMContext, db_
                 logger.error('Повторная попытка создания RemnaWave пользователя не удалась', error=retry_error)
                 from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-                remnawave_retry_queue.enqueue(
+                await remnawave_retry_queue.enqueue(
                     subscription_id=subscription.id,
                     user_id=db_user.id,
                     action='create',
@@ -3182,7 +3182,7 @@ async def handle_toggle_daily_subscription_pause(callback: types.CallbackQuery, 
             logger.error('Ошибка синхронизации с Remnawave при возобновлении', error=e)
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=db_user.id,
                 action='update',
@@ -4657,7 +4657,7 @@ async def _extend_existing_subscription(
         logger.error('⚠ ИСКЛЮЧЕНИЕ ПРИ ОБНОВЛЕНИИ REMNAWAVE', error=e)
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-        remnawave_retry_queue.enqueue(
+        await remnawave_retry_queue.enqueue(
             subscription_id=current_subscription.id,
             user_id=db_user.id,
             action='update',

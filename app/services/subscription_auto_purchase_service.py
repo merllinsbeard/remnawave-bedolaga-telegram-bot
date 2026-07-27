@@ -683,7 +683,7 @@ async def _auto_extend_subscription(
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
         if hasattr(updated_subscription, 'id') and hasattr(updated_subscription, 'user_id'):
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=updated_subscription.id,
                 user_id=updated_subscription.user_id,
                 action='update',
@@ -1065,7 +1065,7 @@ async def _auto_purchase_tariff(
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
         if hasattr(subscription, 'id') and hasattr(subscription, 'user_id'):
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=subscription.user_id,
                 action='create',
@@ -1428,7 +1428,7 @@ async def _auto_purchase_daily_tariff(
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
         if hasattr(subscription, 'id') and hasattr(subscription, 'user_id'):
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=subscription.user_id,
                 action='create',
@@ -1772,7 +1772,7 @@ async def _auto_add_devices(
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
         if hasattr(subscription, 'id') and hasattr(subscription, 'user_id'):
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=subscription.user_id,
                 action='update',
@@ -2128,7 +2128,7 @@ async def _auto_add_traffic(
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
         if hasattr(subscription, 'id') and hasattr(subscription, 'user_id'):
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=subscription.user_id,
                 action='update',
@@ -2511,7 +2511,7 @@ async def try_auto_extend_expired_after_topup(
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
         if hasattr(updated_subscription, 'id') and hasattr(updated_subscription, 'user_id'):
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=updated_subscription.id,
                 user_id=updated_subscription.user_id,
                 action='update',
@@ -2901,7 +2901,7 @@ async def try_resume_disabled_daily_after_topup(
         from app.services.remnawave_retry_queue import remnawave_retry_queue
 
         if hasattr(subscription, 'id') and hasattr(subscription, 'user_id'):
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=subscription.user_id,
                 action='update',

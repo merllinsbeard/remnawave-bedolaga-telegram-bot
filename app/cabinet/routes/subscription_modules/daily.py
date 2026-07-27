@@ -170,7 +170,7 @@ async def toggle_subscription_pause(
             logger.error('Error syncing RemnaWave user on resume', error=e)
             from app.services.remnawave_retry_queue import remnawave_retry_queue
 
-            remnawave_retry_queue.enqueue(
+            await remnawave_retry_queue.enqueue(
                 subscription_id=subscription.id,
                 user_id=user.id,
                 action='create',

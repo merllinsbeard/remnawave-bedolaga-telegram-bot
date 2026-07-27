@@ -8,6 +8,7 @@ requires-python = '==3.13.*'
 dependencies = [
     "aiogram>=3.29.1",
     'sqlalchemy>=2.0.46',
+    'greenlet>=3.1.0',
     'alembic>=1.18.4',
     'asyncpg>=0.31.0',
     'aiosqlite>=0.22.1',

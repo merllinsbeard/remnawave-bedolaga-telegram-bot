@@ -2122,6 +2122,9 @@ class Subscription(Base):
     modem_enabled = Column(Boolean, default=False)
 
     connected_squads = Column(JSON, default=list)
+    # Durable lifecycle keeps one capacity assignment stable even when tariff
+    # eligibility or connected_squads later changes.
+    assigned_capacity_squad_uuid = Column(String(255), nullable=True, index=True)
 
     autopay_enabled = Column(Boolean, default=False)
     autopay_days_before = Column(Integer, default=3)
@@ -2157,6 +2160,13 @@ class Subscription(Base):
     )
     traffic_purchases = relationship(
         'TrafficPurchase', back_populates='subscription', passive_deletes=True, cascade='all, delete-orphan'
+    )
+    remnawave_lifecycle_state = relationship(
+        'RemnaWaveLifecycleState',
+        back_populates='subscription',
+        uselist=False,
+        passive_deletes=True,
+        cascade='all, delete-orphan',
     )
 
     @property
@@ -2316,6 +2326,46 @@ class Subscription(Base):
         if self.status != SubscriptionStatus.ACTIVE.value:
             return False
         return True
+
+
+class RemnaWaveLifecycleState(Base):
+    """Latest durable desired RemnaWave delivery for one subscription."""
+
+    __tablename__ = 'remnawave_lifecycle_states'
+    __table_args__ = (
+        Index('ix_remnawave_lifecycle_pending', 'next_attempt_at', 'locked_at'),
+        CheckConstraint('desired_revision >= delivered_revision', name='ck_remnawave_lifecycle_revision_order'),
+    )
+
+    id = Column(Integer, primary_key=True)
+    subscription_id = Column(
+        Integer,
+        ForeignKey('subscriptions.id', ondelete='CASCADE'),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    action = Column(String(16), nullable=False, default='update')
+    operation = Column(String(32), nullable=False, default='reconcile')
+    desired_revision = Column(BigInteger, nullable=False, default=0, server_default='0')
+    delivered_revision = Column(BigInteger, nullable=False, default=0, server_default='0')
+    attempts = Column(Integer, nullable=False, default=0, server_default='0')
+    next_attempt_at = Column(AwareDateTime(), nullable=True)
+    locked_at = Column(AwareDateTime(), nullable=True)
+    locked_revision = Column(BigInteger, nullable=True)
+    last_error = Column(Text, nullable=True)
+    delivered_at = Column(AwareDateTime(), nullable=True)
+    created_at = Column(AwareDateTime(), nullable=False, default=func.now(), server_default=func.now())
+    updated_at = Column(
+        AwareDateTime(),
+        nullable=False,
+        default=func.now(),
+        onupdate=func.now(),
+        server_default=func.now(),
+    )
+
+    subscription = relationship('Subscription', back_populates='remnawave_lifecycle_state')
 
 
 class TrafficPurchase(Base):
