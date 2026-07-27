@@ -36,6 +36,10 @@ class DummyLocalPayment:
     def __init__(self, payment_id: int = 101) -> None:
         self.id = payment_id
         self.created_at = datetime.now(UTC)
+        self.create_state = 'CREATE_PENDING'
+        self.manual_reconcile_reason = None
+        self.updated_at = self.created_at
+        self.metadata_json = {}
 
 
 class StubPlategaService:
@@ -47,6 +51,8 @@ class StubPlategaService:
         transaction_payload: dict[str, Any] | None = None,
     ) -> None:
         self.is_configured = configured
+        self.api_version = 'v1'
+        self.merchant_id = 'merchant'
         self.response = response or {
             'transactionId': 'trx-001',
             'redirect': 'https://platega.example/pay',
@@ -181,8 +187,10 @@ async def test_create_platega_payment_handles_service_errors(monkeypatch: pytest
     service = _make_service(stub)
     db = DummySession()
 
+    persisted = DummyLocalPayment()
+
     async def fake_create_platega_payment(*_: Any, **__: Any) -> DummyLocalPayment:
-        pytest.fail('local payment must not be created when Platega call fails')
+        return persisted
 
     monkeypatch.setattr(
         payment_service_module,
@@ -203,6 +211,7 @@ async def test_create_platega_payment_handles_service_errors(monkeypatch: pytest
     )
     assert result is None
     assert stub.calls and 'payment_method' in stub.calls[0]
+    assert persisted.create_state == 'AMBIGUOUS_CREATE'
 
 
 def test_get_platega_active_methods_parses_and_filters(monkeypatch: pytest.MonkeyPatch) -> None:

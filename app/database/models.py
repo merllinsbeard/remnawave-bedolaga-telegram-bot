@@ -653,6 +653,19 @@ class PlategaPayment(Base):
     description = Column(Text, nullable=True)
 
     payment_method_code = Column(Integer, nullable=False)
+    api_version = Column(String(8), nullable=False, default='v1', server_default='v1')
+    provider_payment_method = Column(String(64), nullable=True)
+    merchant_id_hash = Column(String(64), nullable=True)
+    payload_hash = Column(String(64), nullable=True)
+    create_request_hash = Column(String(64), nullable=True)
+    create_state = Column(String(32), nullable=False, default='CREATED', server_default='CREATED')
+    create_attempted_at = Column(AwareDateTime(), nullable=True)
+    create_completed_at = Column(AwareDateTime(), nullable=True)
+    provider_validated_at = Column(AwareDateTime(), nullable=True)
+    terminal_at = Column(AwareDateTime(), nullable=True)
+    manual_reconcile_reason = Column(Text, nullable=True)
+    reversal_debt_kopeks = Column(Integer, nullable=False, default=0, server_default='0')
+    integrity_revision = Column(Integer, nullable=False, default=0, server_default='0')
     status = Column(String(50), nullable=False, default='PENDING')
     is_paid = Column(Boolean, default=False)
     paid_at = Column(AwareDateTime(), nullable=True)
@@ -680,6 +693,106 @@ class PlategaPayment(Base):
 
     def __repr__(self) -> str:  # pragma: no cover - debug helper
         return f'<PlategaPayment(id={self.id}, transaction_id={self.platega_transaction_id}, amount={self.amount_rubles}₽, status={self.status}, method={self.payment_method_code})>'
+
+
+class PlategaPaymentEvent(Base):
+    """Immutable, redacted record of one accepted Platega delivery."""
+
+    __tablename__ = 'platega_payment_events'
+    __table_args__ = (
+        UniqueConstraint('event_identity', name='uq_platega_payment_event_identity'),
+        Index('ix_platega_payment_events_payment_received', 'payment_id', 'received_at'),
+        Index('ix_platega_payment_events_transition_identity', 'transition_identity'),
+    )
+
+    id = Column(Integer, primary_key=True)
+    payment_id = Column(Integer, ForeignKey('platega_payments.id', ondelete='CASCADE'), nullable=False)
+    provider_transaction_id = Column(String(255), nullable=False)
+    source = Column(String(16), nullable=False)
+    status = Column(String(32), nullable=False)
+    event_identity = Column(String(64), nullable=False)
+    transition_identity = Column(String(64), nullable=False)
+    raw_body_sha256 = Column(String(64), nullable=False)
+    redacted_metadata = Column(JSON, nullable=False, default=dict)
+    received_at = Column(AwareDateTime(), nullable=False, default=func.now(), server_default=func.now())
+
+    payment = relationship('PlategaPayment', backref='integrity_events')
+
+
+class PlategaPaymentTransition(Base):
+    """Unique restart-safe processing state for one provider status transition."""
+
+    __tablename__ = 'platega_payment_transitions'
+    __table_args__ = (
+        UniqueConstraint('transition_identity', name='uq_platega_payment_transition_identity'),
+        UniqueConstraint(
+            'provider_transaction_id',
+            'status',
+            name='uq_platega_payment_transaction_status',
+        ),
+        Index('ix_platega_payment_transitions_pending', 'next_attempt_at', 'locked_at'),
+    )
+
+    id = Column(Integer, primary_key=True)
+    payment_id = Column(Integer, ForeignKey('platega_payments.id', ondelete='CASCADE'), nullable=False)
+    first_event_id = Column(Integer, ForeignKey('platega_payment_events.id', ondelete='RESTRICT'), nullable=False)
+    provider_transaction_id = Column(String(255), nullable=False)
+    status = Column(String(32), nullable=False)
+    transition_identity = Column(String(64), nullable=False)
+    processing_state = Column(String(24), nullable=False, default='PENDING', server_default='PENDING')
+    attempts = Column(Integer, nullable=False, default=0, server_default='0')
+    next_attempt_at = Column(AwareDateTime(), nullable=True)
+    locked_at = Column(AwareDateTime(), nullable=True)
+    lock_token = Column(String(64), nullable=True)
+    last_error = Column(Text, nullable=True)
+    processed_at = Column(AwareDateTime(), nullable=True)
+    created_at = Column(AwareDateTime(), nullable=False, default=func.now(), server_default=func.now())
+    updated_at = Column(
+        AwareDateTime(),
+        nullable=False,
+        default=func.now(),
+        onupdate=func.now(),
+        server_default=func.now(),
+    )
+
+    payment = relationship('PlategaPayment', backref='integrity_transitions')
+    first_event = relationship('PlategaPaymentEvent')
+
+
+class PlategaPaymentEffect(Base):
+    """Exactly-once business effect and its compensating reversal state."""
+
+    __tablename__ = 'platega_payment_effects'
+    __table_args__ = (
+        UniqueConstraint('payment_id', 'effect_key', name='uq_platega_payment_effect_key'),
+        Index('ix_platega_payment_effects_state', 'state', 'payment_id'),
+    )
+
+    id = Column(Integer, primary_key=True)
+    payment_id = Column(Integer, ForeignKey('platega_payments.id', ondelete='CASCADE'), nullable=False)
+    effect_key = Column(String(128), nullable=False)
+    effect_type = Column(String(32), nullable=False)
+    state = Column(String(24), nullable=False, default='PLANNED', server_default='PLANNED')
+    target_user_id = Column(Integer, ForeignKey('users.id', ondelete='SET NULL'), nullable=True)
+    target_subscription_id = Column(Integer, ForeignKey('subscriptions.id', ondelete='SET NULL'), nullable=True)
+    target_transaction_id = Column(Integer, ForeignKey('transactions.id', ondelete='SET NULL'), nullable=True)
+    amount_kopeks = Column(Integer, nullable=False, default=0, server_default='0')
+    reversal_debt_kopeks = Column(Integer, nullable=False, default=0, server_default='0')
+    before_json = Column(JSON, nullable=True)
+    after_json = Column(JSON, nullable=True)
+    last_error = Column(Text, nullable=True)
+    applied_at = Column(AwareDateTime(), nullable=True)
+    reversed_at = Column(AwareDateTime(), nullable=True)
+    created_at = Column(AwareDateTime(), nullable=False, default=func.now(), server_default=func.now())
+    updated_at = Column(
+        AwareDateTime(),
+        nullable=False,
+        default=func.now(),
+        onupdate=func.now(),
+        server_default=func.now(),
+    )
+
+    payment = relationship('PlategaPayment', backref='integrity_effects')
 
 
 class CloudPaymentsPayment(Base):
@@ -4185,6 +4298,7 @@ class GuestPurchaseStatus(StrEnum):
     PENDING_ACTIVATION = 'pending_activation'
     FAILED = 'failed'
     EXPIRED = 'expired'
+    CHARGEBACKED = 'chargebacked'
 
 
 class GuestPurchase(Base):

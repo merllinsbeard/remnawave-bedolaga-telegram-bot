@@ -36,6 +36,7 @@ from ..schemas.balance import (
     PaymentMethodResponse,
     PendingPaymentListResponse,
     PendingPaymentResponse,
+    PlategaConfirmationResponse,
     SavedCardResponse,
     SavedCardsListResponse,
     StarsInvoiceRequest,
@@ -344,6 +345,9 @@ async def create_topup(
     amount_rubles = request.amount_kopeks / 100
     payment_url = None
     payment_id = None
+    local_attempt_id = None
+    provider = None
+    provider_transaction_id = None
     cabinet_return_url = f'{settings.CABINET_URL.rstrip("/")}/balance/top-up/result?method={request.payment_method}'
     cabinet_success_url = f'{cabinet_return_url}&status=success'
     cabinet_failed_url = f'{cabinet_return_url}&status=failed'
@@ -496,7 +500,11 @@ async def create_topup(
 
             if result and result.get('redirect_url'):
                 payment_url = result.get('redirect_url')
-                payment_id = result.get('transaction_id') or str(result.get('local_payment_id', 'pending'))
+                local_attempt_id = int(result['local_payment_id'])
+                provider = 'platega'
+                provider_transaction_id = str(result['transaction_id'])
+                # Cabinet legacy status routing is keyed by the local DB id.
+                payment_id = str(local_attempt_id)
             else:
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1050,7 +1058,55 @@ async def create_topup(
         amount_rubles=amount_rubles,
         status='pending',
         expires_at=None,
+        local_attempt_id=local_attempt_id,
+        provider=provider,
+        provider_transaction_id=provider_transaction_id,
     )
+
+
+@router.get(
+    '/payments/platega/{local_attempt_id}/confirmation',
+    response_model=PlategaConfirmationResponse,
+)
+async def get_platega_confirmation(
+    local_attempt_id: int,
+    user: User = Depends(get_current_cabinet_user),
+    db: AsyncSession = Depends(get_cabinet_db),
+) -> PlategaConfirmationResponse:
+    """Return v1 confirmation for one authenticated owner's local attempt."""
+
+    from app.services.platega_integrity import (
+        PlategaPayloadError,
+        build_platega_confirmation_contract,
+        get_owned_platega_attempt,
+    )
+
+    payment = await get_owned_platega_attempt(
+        db,
+        local_attempt_id=local_attempt_id,
+        owner_user_id=user.id,
+    )
+    if payment is None:
+        # Same response for absent and foreign rows avoids ownership probing.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Payment attempt not found')
+
+    payment_service = PaymentService()
+    await payment_service.get_platega_payment_status(db, local_attempt_id)
+    payment = await get_owned_platega_attempt(
+        db,
+        local_attempt_id=local_attempt_id,
+        owner_user_id=user.id,
+    )
+    if payment is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Payment attempt not found')
+    try:
+        contract = build_platega_confirmation_contract(payment)
+    except PlategaPayloadError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f'Payment confirmation is not yet complete: {error}',
+        ) from error
+    return PlategaConfirmationResponse.model_validate(contract)
 
 
 def _get_status_info(record: PendingPayment) -> tuple[str, str]:

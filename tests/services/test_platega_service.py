@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 import structlog
 
@@ -18,18 +20,19 @@ def _configure_platega(monkeypatch: pytest.MonkeyPatch, **overrides) -> None:
         monkeypatch.setattr(settings, key, value, raising=False)
 
 
-async def _captured_create_endpoint(monkeypatch: pytest.MonkeyPatch, service: PlategaService) -> str:
-    captured: dict[str, str] = {}
+async def _captured_create_request(monkeypatch: pytest.MonkeyPatch, service: PlategaService) -> dict[str, object]:
+    captured: dict[str, object] = {}
 
     async def fake_request(method, endpoint, **kwargs):
         captured['method'] = method
         captured['endpoint'] = endpoint
+        captured['body'] = kwargs['json_data']
         return {'transactionId': 'tx', 'status': 'PENDING'}
 
     monkeypatch.setattr(service, '_request', fake_request)
-    await service.create_payment(payment_method=2, amount=100.0, currency='RUB')
+    await service.create_payment(payment_method=2, amount=Decimal('100.00'), currency='RUB')
     assert captured['method'] == 'POST'
-    return captured['endpoint']
+    return captured
 
 
 def test_sanitize_description_limits_utf8_bytes() -> None:
@@ -64,7 +67,9 @@ async def test_create_payment_defaults_to_v1_endpoint(monkeypatch: pytest.Monkey
     service = PlategaService()
 
     assert service.api_version == 'v1'
-    assert await _captured_create_endpoint(monkeypatch, service) == '/transaction/process'
+    request = await _captured_create_request(monkeypatch, service)
+    assert request['endpoint'] == '/transaction/process'
+    assert request['body']['paymentMethod'] == 2
 
 
 async def test_create_payment_uses_v2_endpoint_when_configured(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -73,7 +78,9 @@ async def test_create_payment_uses_v2_endpoint_when_configured(monkeypatch: pyte
     service = PlategaService()
 
     assert service.api_version == 'v2'
-    assert await _captured_create_endpoint(monkeypatch, service) == '/v2/transaction/process'
+    request = await _captured_create_request(monkeypatch, service)
+    assert request['endpoint'] == '/v2/transaction/process'
+    assert 'paymentMethod' not in request['body']
 
 
 async def test_base_url_version_suffix_forces_version_and_is_stripped(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -85,7 +92,9 @@ async def test_base_url_version_suffix_forces_version_and_is_stripped(monkeypatc
 
     assert service.base_url == 'https://app.platega.io'
     assert service.api_version == 'v2'
-    assert await _captured_create_endpoint(monkeypatch, service) == '/v2/transaction/process'
+    request = await _captured_create_request(monkeypatch, service)
+    assert request['endpoint'] == '/v2/transaction/process'
+    assert 'paymentMethod' not in request['body']
 
 
 async def test_get_transaction_stays_unversioned(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -175,15 +184,22 @@ async def test_v2_url_field_reaches_returned_redirect_url(monkeypatch: pytest.Mo
     payment_service_module = platega_mixin.import_module('app.services.payment_service')
 
     async def fake_persist(db, **kwargs):
-        return types.SimpleNamespace(id=123)
+        return types.SimpleNamespace(id=123, metadata_json={})
 
     monkeypatch.setattr(payment_service_module, 'create_platega_payment', fake_persist, raising=False)
 
     mixin = platega_mixin.PlategaPaymentMixin()
     mixin.platega_service = service
 
+    class DummyDB:
+        async def commit(self):
+            return None
+
+        async def refresh(self, *_args):
+            return None
+
     result = await mixin.create_platega_payment(
-        db=None,
+        db=DummyDB(),
         user_id=1,
         amount_kopeks=10_000,
         description='Пополнение',

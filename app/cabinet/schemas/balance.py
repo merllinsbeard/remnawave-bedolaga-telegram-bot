@@ -1,7 +1,8 @@
 """Balance and payment schemas for cabinet."""
 
 from datetime import datetime
-from typing import Any
+from decimal import Decimal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -81,6 +82,41 @@ class TopUpResponse(BaseModel):
     amount_rubles: float
     status: str
     expires_at: datetime | None = None
+    local_attempt_id: int | None = None
+    provider: str | None = None
+    provider_transaction_id: str | None = None
+
+
+class PlategaIdentifierBinding(BaseModel):
+    local_id_addressed: Literal[True]
+    provider_transaction_id_bound: Literal[True]
+    merchant_payload_bound: Literal[True]
+    merchant_payload_sha256: str
+
+
+class PlategaConfirmationResponse(BaseModel):
+    contract_version: Literal['platega-confirmation.v1']
+    local_attempt_id: int
+    provider: Literal['platega']
+    provider_transaction_id: str
+    amount: Decimal
+    amount_kopeks: int
+    currency: str
+    payment_method_code: int
+    provider_payment_method: str
+    api_version: Literal['v1', 'v2']
+    status: str
+    is_paid: bool
+    terminal_reversal_state: Literal[
+        'NONE',
+        'CANCELED',
+        'CHARGEBACKED_COMPLETE',
+        'CHARGEBACKED_PARTIAL_MANUAL',
+    ]
+    identifier_binding: PlategaIdentifierBinding
+    created_at: datetime
+    verified_at: datetime
+    update_revision: int
 
 
 class StarsInvoiceRequest(BaseModel):

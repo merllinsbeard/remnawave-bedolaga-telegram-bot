@@ -5,15 +5,21 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import aiohttp
 import structlog
 
 from app.config import settings
+from app.services.platega_integrity import PlategaPayloadError, parse_strict_json
 
 
 logger = structlog.get_logger(__name__)
+
+
+class PlategaCreateAmbiguousError(RuntimeError):
+    """Create may have reached Platega; issuing another POST is unsafe."""
 
 
 class PlategaService:
@@ -59,7 +65,7 @@ class PlategaService:
         self,
         *,
         payment_method: int,
-        amount: float,
+        amount: Decimal,
         currency: str,
         description: str | None = None,
         return_url: str | None = None,
@@ -67,12 +73,15 @@ class PlategaService:
         payload: str | None = None,
     ) -> dict[str, Any] | None:
         body: dict[str, Any] = {
-            'paymentMethod': payment_method,
             'paymentDetails': {
-                'amount': round(amount, 2),
+                # JSON has no decimal type. Conversion happens only after the
+                # value has been quantized by the caller from integer kopeks.
+                'amount': float(amount),
                 'currency': currency,
             },
         }
+        if self.api_version == 'v1':
+            body['paymentMethod'] = payment_method
 
         if description:
             sanitized_description = self._sanitize_description(description, self._description_max_length)
@@ -84,12 +93,17 @@ class PlategaService:
         if payload:
             body['payload'] = payload
 
-        # v1 POST /transaction/process — документированный flow с заданным
-        # paymentMethod (ссылка в поле `redirect`). v2 POST /v2/transaction/process
-        # отвечает полем `url` и нужен мерчантам, у которых карточные каскады
-        # работают только в v2 (#2934: v1 отдаёт 400 «No available card cascades»).
+        # v1 POST /transaction/process is the method-specific flow. The official
+        # v2 endpoint is explicitly methodless, so paymentMethod must be omitted;
+        # the returned page lets the payer choose and responds with `url`.
         endpoint = '/v2/transaction/process' if self.api_version == 'v2' else '/transaction/process'
-        return await self._request('POST', endpoint, json_data=body)
+        return await self._request(
+            'POST',
+            endpoint,
+            json_data=body,
+            allow_retries=False,
+            ambiguous_on_failure=True,
+        )
 
     async def get_transaction(self, transaction_id: str) -> dict[str, Any] | None:
         # Статусный GET не версионируется: в доках Platega путь один — /transaction/{id}.
@@ -103,6 +117,8 @@ class PlategaService:
         *,
         json_data: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        allow_retries: bool = True,
+        ambiguous_on_failure: bool = False,
     ) -> dict[str, Any] | None:
         if not self.is_configured:
             logger.error('Platega service is not configured')
@@ -117,7 +133,8 @@ class PlategaService:
 
         last_error: BaseException | None = None
 
-        for attempt in range(1, self._max_retries + 1):
+        max_attempts = self._max_retries if allow_retries else 1
+        for attempt in range(1, max_attempts + 1):
             try:
                 async with (
                     aiohttp.ClientSession(timeout=self._timeout) as session,
@@ -135,45 +152,57 @@ class PlategaService:
                         logger.error(
                             'Platega API error', response_status=response.status, endpoint=endpoint, raw_text=raw_text
                         )
-                        if response.status in self._retryable_statuses and attempt < self._max_retries:
+                        if ambiguous_on_failure and response.status in self._retryable_statuses:
+                            raise PlategaCreateAmbiguousError(f'create returned retryable HTTP {response.status}')
+                        if response.status in self._retryable_statuses and attempt < max_attempts:
                             await asyncio.sleep(self._retry_delay * attempt)
                             continue
                         return None
 
+                    if ambiguous_on_failure and data is None:
+                        raise PlategaCreateAmbiguousError('create returned an empty or malformed success response')
                     return data
             except asyncio.CancelledError:
                 logger.debug('Platega request cancelled', method=method, endpoint=endpoint)
                 raise
             except TimeoutError as error:
+                if ambiguous_on_failure:
+                    raise PlategaCreateAmbiguousError('create response timed out') from error
                 last_error = error
                 logger.warning(
                     'Platega request timeout, retrying',
                     method=method,
                     endpoint=endpoint,
                     attempt=attempt,
-                    max_retries=self._max_retries,
+                    max_retries=max_attempts,
                 )
             except aiohttp.ClientError as error:
+                if ambiguous_on_failure:
+                    raise PlategaCreateAmbiguousError('create connection failed after request dispatch') from error
                 last_error = error
                 logger.warning(
                     'Platega client error, retrying',
                     method=method,
                     endpoint=endpoint,
                     attempt=attempt,
-                    max_retries=self._max_retries,
+                    max_retries=max_attempts,
                     error=error,
                 )
+            except PlategaCreateAmbiguousError:
+                raise
             except Exception as error:  # pragma: no cover - safety
+                if ambiguous_on_failure:
+                    raise PlategaCreateAmbiguousError('unexpected create transport failure') from error
                 logger.exception('Unexpected Platega error', error=error)
                 return None
 
-            if attempt < self._max_retries:
+            if attempt < max_attempts:
                 await asyncio.sleep(self._retry_delay * attempt)
 
         if last_error is not None:
             logger.error(
                 'Platega request failed after all retries',
-                max_retries=self._max_retries,
+                max_retries=max_attempts,
                 method=method,
                 endpoint=endpoint,
                 last_error=last_error,
@@ -192,8 +221,8 @@ class PlategaService:
         content_type = response.headers.get('Content-Type', '')
         if 'json' in content_type.lower() or not content_type:
             try:
-                return json.loads(raw_text), raw_text
-            except json.JSONDecodeError as error:
+                return parse_strict_json(raw_text.encode(), max_bytes=1024 * 1024), raw_text
+            except (json.JSONDecodeError, PlategaPayloadError) as error:
                 logger.error('Failed to decode Platega JSON response', url=response.url, error=error)
                 return None, raw_text
 

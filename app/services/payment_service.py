@@ -729,7 +729,11 @@ class PaymentService(
         self.heleket_service = HeleketService() if settings.is_heleket_enabled() else None
         self.mulenpay_service = MulenPayService() if settings.is_mulenpay_enabled() else None
         self.pal24_service = Pal24Service() if settings.is_pal24_enabled() else None
-        self.platega_service = PlategaService() if settings.is_platega_enabled() else None
+        self.platega_service = (
+            PlategaService()
+            if settings.is_platega_enabled() or settings.is_platega_reconciliation_configured()
+            else None
+        )
         self.wata_service = WataService() if settings.is_wata_enabled() else None
         self.cloudpayments_service = CloudPaymentsService() if settings.is_cloudpayments_enabled() else None
         self.nalogo_service = NaloGoService() if settings.is_nalogo_enabled() else None
@@ -993,9 +997,9 @@ class PaymentService(
                 language=settings.DEFAULT_LANGUAGE,
                 payment_method_code=method_code,
                 return_url=return_url,
+                metadata=guest_metadata,
             )
             if result:
-                await _patch_guest_metadata(result['local_payment_id'], 'platega')
                 return {
                     'payment_url': result.get('redirect_url'),
                     'payment_id': result.get('correlation_id'),

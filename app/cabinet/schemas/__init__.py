@@ -16,6 +16,7 @@ from .auth import (
 from .balance import (
     BalanceResponse,
     PaymentMethodResponse,
+    PlategaConfirmationResponse,
     TopUpRequest,
     TopUpResponse,
     TransactionListResponse,
@@ -58,6 +59,7 @@ __all__ = [
     'PasswordForgotRequest',
     'PasswordResetRequest',
     'PaymentMethodResponse',
+    'PlategaConfirmationResponse',
     'ReferralEarningResponse',
     # Referral
     'ReferralInfoResponse',
