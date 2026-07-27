@@ -19,6 +19,13 @@ from app.external.tribute import TributeService as TributeAPI
 from app.external.wata_webhook import WataWebhookHandler
 from app.services.pal24_service import Pal24Service
 from app.services.payment_service import PaymentService
+from app.services.platega_integrity import (
+    PlategaAuthenticationError,
+    PlategaPayloadError,
+    authenticate_callback_headers,
+    parse_strict_json,
+    sha256_hex,
+)
 from app.services.tribute_service import TributeService
 
 
@@ -119,6 +126,7 @@ async def _process_payment_service_callback(
     payment_service: PaymentService,
     payload: dict,
     method_name: str,
+    **kwargs,
 ) -> bool:
     db_generator = get_db()
     try:
@@ -128,7 +136,7 @@ async def _process_payment_service_callback(
 
     try:
         process_callback = getattr(payment_service, method_name)
-        return await process_callback(db, payload)
+        return await process_callback(db, payload, **kwargs)
     finally:
         try:
             await db_generator.__anext__()
@@ -686,24 +694,22 @@ def create_payment_router(bot: Bot, payment_service: PaymentService) -> APIRoute
 
         @router.post(settings.PLATEGA_WEBHOOK_PATH)
         async def platega_webhook(request: Request) -> JSONResponse:
-            merchant_id = request.headers.get('X-MerchantId', '')
-            secret = request.headers.get('X-Secret', '')
             raw_body = await request.body()
-            if not merchant_id and not secret and not raw_body.strip():
-                logger.info('Platega webhook verification ping (no auth headers, empty body)')
-                return JSONResponse({'status': 'ok'})
-            if not (
-                hmac.compare_digest(merchant_id, settings.PLATEGA_MERCHANT_ID or '')
-                and hmac.compare_digest(secret, settings.PLATEGA_SECRET or '')
-            ):
+            try:
+                authenticate_callback_headers(
+                    list(request.scope.get('headers', [])),
+                    expected_merchant_id=settings.PLATEGA_MERCHANT_ID or '',
+                    expected_secret=settings.PLATEGA_SECRET or '',
+                )
+            except PlategaAuthenticationError:
                 return JSONResponse(
                     {'status': 'error', 'reason': 'unauthorized'},
                     status_code=status.HTTP_401_UNAUTHORIZED,
                 )
 
             try:
-                payload = await request.json()
-            except json.JSONDecodeError:
+                payload = parse_strict_json(raw_body)
+            except PlategaPayloadError:
                 return JSONResponse(
                     {'status': 'error', 'reason': 'invalid_json'},
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -714,13 +720,12 @@ def create_payment_router(bot: Bot, payment_service: PaymentService) -> APIRoute
                     payment_service,
                     payload,
                     'process_platega_webhook',
+                    raw_body_sha256=sha256_hex(raw_body),
                 )
                 if success:
                     return JSONResponse({'status': 'ok'})
 
-                transaction_id = (
-                    payload.get('id') or payload.get('transactionId') or payload.get('transaction_id') or 'unknown'
-                )
+                transaction_id = payload.get('id') or 'unknown'
                 logger.error('Platega webhook processing failed', transaction_id=transaction_id)
                 return JSONResponse(
                     {'status': 'error', 'reason': 'not_processed'},

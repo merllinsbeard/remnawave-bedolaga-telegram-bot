@@ -611,6 +611,17 @@ class Settings(BaseSettings):
     PLATEGA_WEBHOOK_PATH: str = '/platega-webhook'
     PLATEGA_WEBHOOK_HOST: str = '0.0.0.0'
     PLATEGA_WEBHOOK_PORT: int = 8086
+    PLATEGA_WEBHOOK_MAX_BODY_BYTES: int = 65536
+    # Official callbacks carry a numeric paymentMethod while transaction status
+    # responses carry a provider identifier such as SBPQR. Keep that binding
+    # operator-configurable instead of guessing from display labels.
+    PLATEGA_METHOD_IDENTIFIERS: str = '2:SBPQR'
+    # Reconciliation never creates a payment. It only converges already
+    # persisted attempts when credentials are present.
+    PLATEGA_RECONCILIATION_ENABLED: bool = True
+    PLATEGA_INTEGRITY_RETRY_INTERVAL_SECONDS: int = 30
+    PLATEGA_INTEGRITY_LOCK_TIMEOUT_SECONDS: int = 120
+    PLATEGA_INTEGRITY_MAX_BACKOFF_SECONDS: int = 3600
 
     WATA_ENABLED: bool = False
     WATA_DISPLAY_NAME: str = 'Wata'
@@ -2311,6 +2322,13 @@ class Settings(BaseSettings):
     def is_platega_enabled(self) -> bool:
         return self.PLATEGA_ENABLED and self.PLATEGA_MERCHANT_ID is not None and self.PLATEGA_SECRET is not None
 
+    def is_platega_reconciliation_configured(self) -> bool:
+        return (
+            self.PLATEGA_RECONCILIATION_ENABLED
+            and bool((self.PLATEGA_MERCHANT_ID or '').strip())
+            and bool((self.PLATEGA_SECRET or '').strip())
+        )
+
     def get_platega_display_name(self) -> str:
         name = (self.PLATEGA_DISPLAY_NAME or '').strip()
         if not name:
@@ -2356,6 +2374,26 @@ class Settings(BaseSettings):
             return [2]
 
         return methods
+
+    def get_platega_method_identifiers(self) -> dict[int, str]:
+        result: dict[int, str] = {}
+        for item in str(self.PLATEGA_METHOD_IDENTIFIERS or '').replace(';', ',').split(','):
+            item = item.strip()
+            if not item or ':' not in item:
+                continue
+            code_raw, identifier_raw = item.split(':', 1)
+            try:
+                code = int(code_raw.strip())
+            except ValueError:
+                logger.warning('Invalid Platega method identifier code', value=code_raw)
+                continue
+            identifier = identifier_raw.strip().upper()
+            if identifier:
+                result[code] = identifier
+        return result
+
+    def get_platega_method_identifier(self, method_code: int) -> str | None:
+        return self.get_platega_method_identifiers().get(method_code)
 
     @staticmethod
     def get_platega_method_definitions() -> dict[int, dict[str, str]]:

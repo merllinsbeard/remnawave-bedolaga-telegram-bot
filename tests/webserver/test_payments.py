@@ -1,3 +1,4 @@
+import hashlib
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -123,6 +124,99 @@ async def test_yookassa_unknown_ip(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = json.loads(response.body.decode('utf-8'))
     assert payload['reason'] == 'unknown_ip'
     service.process_yookassa_webhook.assert_not_awaited()
+
+
+def _build_raw_header_request(path: str, body: bytes, headers: list[tuple[bytes, bytes]]) -> Request:
+    scope = {
+        'type': 'http',
+        'asgi': {'version': '3.0'},
+        'method': 'POST',
+        'path': path,
+        'headers': headers,
+    }
+
+    async def receive() -> dict:
+        return {'type': 'http.request', 'body': body, 'more_body': False}
+
+    return Request(scope, receive)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    'headers',
+    [
+        [],
+        [(b'x-merchantid', b'merchant')],
+        [(b'x-merchantid', b'merchant'), (b'x-secret', b'wrong')],
+        [(b'x-merchantid', b'merchant'), (b'x-secret', b'secret'), (b'X-Secret', b'secret')],
+        [(b'x-merchantid', b'merchant,other'), (b'x-secret', b'secret')],
+    ],
+)
+async def test_platega_webhook_rejects_missing_wrong_duplicate_or_ambiguous_auth(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: list[tuple[bytes, bytes]],
+) -> None:
+    monkeypatch.setattr(settings, 'PLATEGA_ENABLED', True, raising=False)
+    monkeypatch.setattr(settings, 'PLATEGA_MERCHANT_ID', 'merchant', raising=False)
+    monkeypatch.setattr(settings, 'PLATEGA_SECRET', 'secret', raising=False)
+    monkeypatch.setattr(settings, 'PLATEGA_WEBHOOK_PATH', '/platega', raising=False)
+    service = SimpleNamespace(process_platega_webhook=AsyncMock())
+    router = create_payment_router(DummyBot(), service)
+    route = _get_route(router, '/platega')
+    response = await route.endpoint(_build_raw_header_request('/platega', b'{}', headers))
+    assert response.status_code == 401
+    service.process_platega_webhook.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize('body', [b'', b'{', b'[]', b'{"id":1,"id":2}', b'{"x":NaN}'])
+async def test_platega_webhook_rejects_malformed_or_duplicate_key_json(
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+) -> None:
+    monkeypatch.setattr(settings, 'PLATEGA_ENABLED', True, raising=False)
+    monkeypatch.setattr(settings, 'PLATEGA_MERCHANT_ID', 'merchant', raising=False)
+    monkeypatch.setattr(settings, 'PLATEGA_SECRET', 'secret', raising=False)
+    monkeypatch.setattr(settings, 'PLATEGA_WEBHOOK_PATH', '/platega', raising=False)
+    service = SimpleNamespace(process_platega_webhook=AsyncMock())
+    router = create_payment_router(DummyBot(), service)
+    route = _get_route(router, '/platega')
+    response = await route.endpoint(
+        _build_raw_header_request(
+            '/platega',
+            body,
+            [(b'x-merchantid', b'merchant'), (b'x-secret', b'secret')],
+        )
+    )
+    assert response.status_code == 400
+    service.process_platega_webhook.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_platega_webhook_passes_raw_hash_to_integrity_processor(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, 'PLATEGA_ENABLED', True, raising=False)
+    monkeypatch.setattr(settings, 'PLATEGA_MERCHANT_ID', 'merchant', raising=False)
+    monkeypatch.setattr(settings, 'PLATEGA_SECRET', 'secret', raising=False)
+    monkeypatch.setattr(settings, 'PLATEGA_WEBHOOK_PATH', '/platega', raising=False)
+    service = SimpleNamespace(process_platega_webhook=AsyncMock(return_value=True))
+
+    async def fake_callback(svc, payload_arg, method, **kwargs):
+        return await getattr(svc, method)(None, payload_arg, **kwargs)
+
+    monkeypatch.setattr('app.webserver.payments._process_payment_service_callback', fake_callback)
+    body = b'{"id":"provider-1"}'
+    router = create_payment_router(DummyBot(), service)
+    route = _get_route(router, '/platega')
+    response = await route.endpoint(
+        _build_raw_header_request(
+            '/platega',
+            body,
+            [(b'x-merchantid', b'merchant'), (b'x-secret', b'secret')],
+        )
+    )
+    assert response.status_code == 200
+    kwargs = service.process_platega_webhook.await_args.kwargs
+    assert kwargs['raw_body_sha256'] == hashlib.sha256(body).hexdigest()
 
 
 @pytest.mark.anyio

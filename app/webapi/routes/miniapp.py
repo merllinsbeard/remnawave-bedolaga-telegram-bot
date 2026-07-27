@@ -1686,25 +1686,26 @@ async def _resolve_platega_payment_status(
     user: User,
     query: MiniAppPaymentStatusQuery,
 ) -> MiniAppPaymentStatusResult:
-    from app.database.crud.platega import (
-        get_platega_payment_by_correlation_id,
-        get_platega_payment_by_id,
-        get_platega_payment_by_transaction_id,
+    from app.services.platega_integrity import (
+        PlategaPayloadError,
+        build_platega_confirmation_contract,
+        get_owned_platega_attempt,
     )
 
-    payment = None
     local_id = query.local_payment_id
+    payment = None
     if local_id:
-        payment = await get_platega_payment_by_id(db, local_id)
-
-    if not payment and query.payment_id:
-        payment = await get_platega_payment_by_transaction_id(db, query.payment_id)
-
-    if not payment and query.payload:
-        correlation = str(query.payload).replace('platega:', '')
-        payment = await get_platega_payment_by_correlation_id(db, correlation)
-
-    if not payment or payment.user_id != user.id:
+        payment = await get_owned_platega_attempt(
+            db,
+            local_attempt_id=local_id,
+            owner_user_id=user.id,
+        )
+    identifiers_match = bool(
+        payment
+        and (not query.payment_id or query.payment_id == payment.platega_transaction_id)
+        and (not query.payload or query.payload == payment.payload)
+    )
+    if not identifiers_match:
         return MiniAppPaymentStatusResult(
             method='platega',
             status='pending',
@@ -1720,7 +1721,19 @@ async def _resolve_platega_payment_status(
         )
 
     status_info = await payment_service.get_platega_payment_status(db, payment.id)
-    refreshed_payment = (status_info or {}).get('payment') or payment
+    refreshed_payment = await get_owned_platega_attempt(
+        db,
+        local_attempt_id=payment.id,
+        owner_user_id=user.id,
+    )
+    if refreshed_payment is None:
+        return MiniAppPaymentStatusResult(
+            method='platega',
+            status='pending',
+            is_paid=False,
+            amount_kopeks=query.amount_kopeks,
+            message='Payment not found',
+        )
 
     status_raw = (status_info or {}).get('status') or getattr(payment, 'status', None)
     is_paid_flag = bool((status_info or {}).get('is_paid') or getattr(payment, 'is_paid', False))
@@ -1734,16 +1747,30 @@ async def _resolve_platega_payment_status(
 
     extra: dict[str, Any] = {
         'local_payment_id': refreshed_payment.id,
-        'payment_id': refreshed_payment.platega_transaction_id,
-        'correlation_id': refreshed_payment.correlation_id,
+        'provider': 'platega',
+        'provider_transaction_id': refreshed_payment.platega_transaction_id,
         'status': status_raw,
         'is_paid': getattr(refreshed_payment, 'is_paid', False),
-        'payload': query.payload,
-        'started_at': query.started_at,
+        'identifier_binding': {
+            'query_provider_id_matches': not query.payment_id
+            or query.payment_id == refreshed_payment.platega_transaction_id,
+            'query_payload_matches': not query.payload or query.payload == refreshed_payment.payload,
+        },
     }
 
-    if status_info and status_info.get('remote'):
-        extra['remote'] = status_info.get('remote')
+    try:
+        extra['confirmation'] = build_platega_confirmation_contract(refreshed_payment)
+    except PlategaPayloadError:
+        if status_value == 'paid':
+            return MiniAppPaymentStatusResult(
+                method='platega',
+                status='pending',
+                is_paid=False,
+                amount_kopeks=refreshed_payment.amount_kopeks,
+                currency=refreshed_payment.currency,
+                message='Verified confirmation is incomplete',
+                extra=extra,
+            )
 
     return MiniAppPaymentStatusResult(
         method='platega',
